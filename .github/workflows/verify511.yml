@@ -1,0 +1,71 @@
+name: Verify Loki trace IDs
+on:
+  push:
+    branches: [ci/511]
+permissions:
+  contents: read
+jobs:
+  coordinator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: coordinator
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install test tools
+        run: |
+          pip install -q uv tox
+          curl -fsSL --retry 3 -o cos-tool-amd64 https://github.com/canonical/cos-tool/releases/latest/download/cos-tool-amd64
+          chmod +x cos-tool-amd64
+      - name: Reproduce on main
+        run: |
+          git restore --source=ae5c833 -- src/charm.py
+          export PYTHONPATH="$PWD:$PWD/lib:$PWD/src"
+          if uv run --frozen --isolated --extra=dev pytest tests/unit/test_telemetry_correlation.py::test_logs_to_traces_config_tempo_datasource >/tmp/before 2>&1; then exit 1; fi
+          tail -40 /tmp/before
+          grep 'assert \[\] ==' /tmp/before
+          git restore -- src/charm.py
+      - name: Unit tests
+        if: always()
+        run: |
+          git restore -- src/charm.py
+          tox -e unit
+      - name: Lint
+        if: always()
+        run: tox -e lint
+      - name: Static checks
+        if: always()
+        run: |
+          git branch main ae5c833
+          tox -e static
+      - name: JavaScript regex checks
+        if: always()
+        run: |
+          python - <<'PY' > /tmp/matcher.json
+          import ast, json, pathlib
+          tree = ast.parse(pathlib.Path('src/charm.py').read_text())
+          for node in ast.walk(tree):
+              if isinstance(node, ast.Dict):
+                  for k,v in zip(node.keys,node.values):
+                      if getattr(k,'value',None)=='matcherRegex':
+                          print(json.dumps(ast.literal_eval(v)))
+          PY
+          node <<'JS'
+          const matcher=new RegExp(require('/tmp/matcher.json'));
+          const assert=require('node:assert/strict');
+          const id='4bf92f3577b34da6a3ce929d0e0e4736';
+          for(const key of ['trace_id','traceID','traceId','tid']){
+            for(const line of ['level=INFO '+key+'='+id, JSON.stringify({level:'INFO',[key]:id}), JSON.stringify({[key]:id},null,2)]){
+              assert.deepEqual(matcher.exec(line)?.slice(1),[id]);
+            }
+          }
+          assert.equal(matcher.test('{"other_trace_id":"abc"}'),false);
+          assert.equal(matcher.test('{"trace_id":null}'),false);
+          JS
